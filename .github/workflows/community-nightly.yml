@@ -1,0 +1,227 @@
+name: BitChord Community Nightly
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bitchord-community-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      UPSTREAM_REPO: kushagrasinghx/BitChord
+      UPSTREAM_REF: v1.11.1
+
+    steps:
+      - name: Checkout community build configuration
+        uses: actions/checkout@v4
+        with:
+          path: community
+
+      - name: Checkout upstream BitChord source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Apply audited community patch
+        run: python3 community/scripts/patch_bitchord.py --source upstream
+
+      - name: Write optional service configuration
+        working-directory: upstream
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
+        run: |
+          {
+            printf 'LASTFM_API_KEY=%s\n' "$LASTFM_API_KEY"
+            printf 'LASTFM_SECRET=%s\n' "$LASTFM_SECRET"
+            printf 'LISTEN_TOGETHER_SERVER=%s\n' "$LISTEN_TOGETHER_SERVER"
+            printf 'ADDON_AUTH_SERVER=%s\n' "$ADDON_AUTH_SERVER"
+          } > local.properties
+
+      - name: Configure persistent community signing key
+        id: signing
+        working-directory: upstream
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BITCHORD_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.BITCHORD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BITCHORD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.BITCHORD_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets are missing. Tests and build will run, but no installable APK release will be published."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > community-release.jks
+          test -s community-release.jks
+          {
+            printf 'storeFile=community-release.jks\n'
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } > keystore.properties
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests and build optimized production APKs
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDevDebugUnitTest :app:assembleProdRelease
+
+      - name: Prepare patched corresponding source archive
+        id: source
+        shell: bash
+        run: |
+          VERSION="1.11.1-adee.nightly.${GITHUB_RUN_NUMBER}"
+          TAG="v${VERSION}"
+          UPSTREAM_SHA="$(git -C upstream rev-parse HEAD)"
+          mkdir -p upstream/community-build
+          cp community/README.md upstream/community-build/README.md
+          cp community/INFORMASI-RESMI.md upstream/community-build/INFORMASI-RESMI.md
+          cp community/scripts/patch_bitchord.py upstream/community-build/patch_bitchord.py
+          cat > upstream/community-build/BUILD-INFO.md <<EOF
+          # BitChord Community Build
+
+          - Community version: ${VERSION}
+          - Upstream repository: https://github.com/${UPSTREAM_REPO}
+          - Upstream ref: ${UPSTREAM_REF}
+          - Exact upstream commit: ${UPSTREAM_SHA}
+          - Community repository: https://github.com/${GITHUB_REPOSITORY}
+          - Package ID: com.zeein.bitchord
+          - License: GNU GPL v3.0
+
+          This is an unofficial community build. Original BitChord copyright
+          notices and creator attribution remain intact. This archive contains
+          the complete patched corresponding source and build scripts.
+          EOF
+          SOURCE_ZIP="$GITHUB_WORKSPACE/BitChord-community-source-${TAG}.zip"
+          (
+            cd upstream
+            zip -qr "$SOURCE_ZIP" . \
+              -x ".git/*" "*/.git/*" ".gradle/*" "*/.gradle/*" \
+                 "*/build/*" "*/build/**" "local.properties" \
+                 "keystore.properties" "*.jks" "community-release.jks"
+          )
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_zip=${SOURCE_ZIP}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK package, version, and signing certificate
+        if: steps.signing.outputs.available == 'true'
+        id: apk
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/prod/release"
+          UNIVERSAL="$(find "$APK_DIR" -maxdepth 1 -type f -name '*universal*.apk' -print -quit)"
+          ARM64="$(find "$APK_DIR" -maxdepth 1 -type f -name '*arm64-v8a*.apk' -print -quit)"
+          V7A="$(find "$APK_DIR" -maxdepth 1 -type f -name '*armeabi-v7a*.apk' -print -quit)"
+          X86_64="$(find "$APK_DIR" -maxdepth 1 -type f -name '*x86_64*.apk' -print -quit)"
+          test -n "$UNIVERSAL"
+
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          AAPT="$BUILD_TOOLS/aapt"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          test -x "$AAPT"
+          test -x "$APKSIGNER"
+
+          VERSION="${{ steps.source.outputs.version }}"
+          TAG="${{ steps.source.outputs.tag }}"
+          OUT="$GITHUB_WORKSPACE"
+
+          cp "$UNIVERSAL" "$OUT/BitChord-${TAG}.apk"
+          if [[ -n "$ARM64" ]]; then cp "$ARM64" "$OUT/BitChord-${TAG}_arm64-v8a.apk"; fi
+          if [[ -n "$V7A" ]]; then cp "$V7A" "$OUT/BitChord-${TAG}_armeabi-v7a.apk"; fi
+          if [[ -n "$X86_64" ]]; then cp "$X86_64" "$OUT/BitChord-${TAG}_x86_64.apk"; fi
+
+          for apk in "$OUT"/BitChord-"$TAG"*.apk; do
+            "$APKSIGNER" verify --verbose "$apk"
+            "$AAPT" dump badging "$apk" | grep -F "name='com.zeein.bitchord'"
+            "$AAPT" dump badging "$apk" | grep -F "versionName='${VERSION}'"
+            sha256sum "$apk"
+          done
+
+      - name: Publish a new unique prerelease
+        if: steps.signing.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.source.outputs.tag }}"
+          VERSION="${{ steps.source.outputs.version }}"
+          cat > release-notes.md <<EOF
+          # BitChord Community Nightly ${VERSION}
+
+          Unofficial community prerelease based on upstream ${UPSTREAM_REF}.
+
+          - Separate Android package ID: com.zeein.bitchord.
+          - Settings footer credits the original creator and community maintainer.
+          - In-app updater reads numbered prereleases from this repository.
+          - Universal and ABI-specific APKs are attached where available.
+          - Complete patched GPLv3 corresponding source archive is attached.
+
+          Upstream source commit: ${{ steps.source.outputs.upstream_sha }}
+          Original project: https://github.com/${UPSTREAM_REPO}
+          Community maintainer: Putra Mayfarlando Ardiyanto
+          Community information: https://github.com/${GITHUB_REPOSITORY}/blob/main/INFORMASI-RESMI.md
+
+          This is a test prerelease, not an official BitChord release.
+          EOF
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE/BitChord-${TAG}.apk" \
+            "$GITHUB_WORKSPACE/BitChord-community-source-${TAG}.zip" \
+            "$GITHUB_WORKSPACE"/BitChord-"$TAG"_*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "BitChord Community Nightly ${VERSION}" \
+            --notes-file release-notes.md
+          echo "Published: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source archive when signing is not configured
+        if: steps.signing.outputs.available != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-community-source-${{ steps.source.outputs.tag }}
+          path: ${{ steps.source.outputs.source_zip }}
+          if-no-files-found: error
+
+      - name: Explain why no APK release was published
+        if: steps.signing.outputs.available != 'true'
+        shell: bash
+        run: |
+          {
+            echo "## Build completed; APK release skipped"
+            echo
+            echo "Tests and the unsigned production build completed. No installable APK was published because the persistent community signing keystore is not configured."
+            echo
+            echo "Add the four BITCHORD_KEYSTORE_* repository Actions secrets documented in README.md, then rerun this workflow."
+            echo "A stable signing key is required for Android to accept future nightlies as in-place updates."
+          } >> "$GITHUB_STEP_SUMMARY"
