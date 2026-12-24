@@ -191,6 +191,7 @@ jobs:
             cd "$OUT"
             sha256sum BitChord-"$TAG"*.apk "BitChord-community-source-$TAG.zip" > SHA256SUMS
             sha256sum -c SHA256SUMS
+          )
 
       - name: Publish a new unique prerelease
         if: steps.signing.outputs.available == 'true'
