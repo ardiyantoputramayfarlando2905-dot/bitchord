@@ -64,7 +64,7 @@ jobs:
             printf 'ADDON_AUTH_SERVER=%s\n' "$ADDON_AUTH_SERVER"
           } > local.properties
 
-      - name: Configure persistent community signing key
+      - name: Configure community APK signing
         id: signing
         working-directory: upstream
         env:
@@ -74,13 +74,29 @@ jobs:
           KEY_PASSWORD: ${{ secrets.BITCHORD_KEY_PASSWORD }}
         shell: bash
         run: |
-          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Signing secrets are missing. Tests and build will run, but no installable APK release will be published."
-            exit 0
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > community-release.jks
+            test -s community-release.jks
+            persistent=true
+            echo "Using the persistent community signing key."
+          else
+            # Match the Metrolist community-nightly behavior: publish a usable test APK
+            # even before a long-lived community keystore has been configured.
+            # This temporary key is unique to this run; later builds may require reinstall.
+            KEYSTORE_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+            KEY_ALIAS="bitchord-community-ci"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            keytool -genkeypair -v -storetype JKS \
+              -keystore community-release.jks \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -dname "CN=BitChord Community CI,O=Community Build,C=ID" \
+              -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+            persistent=false
+            echo "::warning::Persistent signing secrets are not configured. This release uses a temporary test key; reinstall may be required for future updates."
           fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > community-release.jks
-          test -s community-release.jks
           {
             printf 'storeFile=community-release.jks\n'
             printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
@@ -88,6 +104,7 @@ jobs:
             printf 'keyPassword=%s\n' "$KEY_PASSWORD"
           } > keystore.properties
           echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "persistent=$persistent" >> "$GITHUB_OUTPUT"
 
       - name: Run unit tests and build optimized production APKs
         working-directory: upstream
@@ -164,20 +181,32 @@ jobs:
           if [[ -n "$X86_64" ]]; then cp "$X86_64" "$OUT/BitChord-${TAG}_x86_64.apk"; fi
 
           for apk in "$OUT"/BitChord-"$TAG"*.apk; do
-            "$APKSIGNER" verify --verbose "$apk"
+            test -s "$apk"
+            unzip -t "$apk" >/dev/null
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
             "$AAPT" dump badging "$apk" | grep -F "name='com.zeein.bitchord'"
             "$AAPT" dump badging "$apk" | grep -F "versionName='${VERSION}'"
-            sha256sum "$apk"
           done
+          (
+            cd "$OUT"
+            sha256sum BitChord-"$TAG"*.apk "BitChord-community-source-$TAG.zip" > SHA256SUMS
+            sha256sum -c SHA256SUMS
 
       - name: Publish a new unique prerelease
         if: steps.signing.outputs.available == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PERSISTENT_SIGNING: ${{ steps.signing.outputs.persistent }}
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${{ steps.source.outputs.tag }}"
           VERSION="${{ steps.source.outputs.version }}"
+          if [[ "$PERSISTENT_SIGNING" == "true" ]]; then
+            SIGNING_NOTE="Signed with the persistent community keystore. Keep this key unchanged for compatible in-place updates."
+          else
+            SIGNING_NOTE="Signed with a temporary CI test key because a persistent keystore is not configured. Future builds use a different key and may require uninstalling the previous community APK before installing the new one."
+          fi
           cat > release-notes.md <<EOF
           # BitChord Community Nightly ${VERSION}
 
@@ -188,6 +217,7 @@ jobs:
           - In-app updater reads numbered prereleases from this repository.
           - Universal and ABI-specific APKs are attached where available.
           - Complete patched GPLv3 corresponding source archive is attached.
+          - Signing: ${SIGNING_NOTE}
 
           Upstream source commit: ${{ steps.source.outputs.upstream_sha }}
           Original project: https://github.com/${UPSTREAM_REPO}
@@ -200,29 +230,20 @@ jobs:
             "$GITHUB_WORKSPACE/BitChord-${TAG}.apk" \
             "$GITHUB_WORKSPACE/BitChord-community-source-${TAG}.zip" \
             "$GITHUB_WORKSPACE"/BitChord-"$TAG"_*.apk \
+            "$GITHUB_WORKSPACE/SHA256SUMS" \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "BitChord Community Nightly ${VERSION}" \
             --notes-file release-notes.md
           echo "Published: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload source archive when signing is not configured
-        if: steps.signing.outputs.available != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: bitchord-community-source-${{ steps.source.outputs.tag }}
-          path: ${{ steps.source.outputs.source_zip }}
-          if-no-files-found: error
-
-      - name: Explain why no APK release was published
-        if: steps.signing.outputs.available != 'true'
+      - name: Record release signing mode
+        if: always() && steps.signing.outputs.available == 'true'
         shell: bash
         run: |
-          {
-            echo "## Build completed; APK release skipped"
-            echo
-            echo "Tests and the unsigned production build completed. No installable APK was published because the persistent community signing keystore is not configured."
-            echo
-            echo "Add the four BITCHORD_KEYSTORE_* repository Actions secrets documented in README.md, then rerun this workflow."
-            echo "A stable signing key is required for Android to accept future nightlies as in-place updates."
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.signing.outputs.persistent }}" == "true" ]]; then
+            echo "## Release signed with the persistent community key" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Release signed with a temporary CI test key" >> "$GITHUB_STEP_SUMMARY"
+            echo "Future builds may require uninstalling the previous community build before updating." >> "$GITHUB_STEP_SUMMARY"
+          fi

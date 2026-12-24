@@ -11,7 +11,7 @@ The original BitChord application was created by **Kushagra Singh**. This reposi
 - In-app updater reads this repository's numbered prereleases, so a community nightly can be detected without depending on upstream stable releases.
 - Nightly version comparison handles numbered suffixes correctly (for example, nightly 10 is newer than nightly 9).
 - CI runs the upstream unit-test task and builds optimized production APKs.
-- When a persistent signing key is configured, CI verifies APK signatures and package/version metadata before publishing a new unique prerelease.
+- CI verifies APK signatures and package/version metadata before publishing a new unique prerelease. A persistent signing key is used when configured; otherwise CI creates a temporary test key so the APK and source archive are still published.
 - ABI-specific and universal APKs are attached when available.
 - Every binary release includes the full corresponding patched source archive, as required by the upstream GPLv3 licensing.
 
@@ -21,15 +21,15 @@ Core playback and application features are retained from upstream. This patch do
 
 Open [GitHub Releases](https://github.com/ardiyantoputramayfarlando2905-dot/bitchord/releases). Nightly versions are prereleases and may contain regressions. Each workflow run uses a unique tag; existing releases are not overwritten.
 
-The community build uses a different package ID from the upstream application. Future community updates still require the same private signing key used for the first community APK.
+The community build uses a different package ID from the upstream application. For compatible in-place updates, configure the four persistent `BITCHORD_KEYSTORE_*` Actions secrets and keep the same keystore. If those secrets are absent, the workflow still publishes a test APK signed with a temporary CI key; a later nightly may require uninstalling the previous community APK and reinstalling the new one.
 
-## Build process
+## Source code and build process
 
-The workflow checks out the pinned upstream tag `v1.11.1`, applies `scripts/patch_bitchord.py`, runs tests, and builds the optimized production variant. A full patched source archive is produced for each run.
+The repository contains the community patch, build workflow, documentation, and licensing information. The complete upstream source with the exact community patch is packaged as a source ZIP and attached to each GitHub Release (the upstream tree is large and is not copied into Git history). The workflow checks out the pinned upstream tag `v1.11.1`, applies `scripts/patch_bitchord.py`, runs tests, builds the optimized production variant, verifies the signed APK, and publishes the APK, source ZIP, and SHA-256 manifest together.
 
 ## Required signing secrets
 
-GitHub Actions can test and build the source without a signing key. It will **not publish an installable APK release** until these repository Actions secrets are configured:
+The following repository Actions secrets are recommended for persistent signing and seamless future updates. They are optional: without them, CI creates a temporary test key and still publishes the APK and source archive.
 
 - `BITCHORD_KEYSTORE_BASE64`
 - `BITCHORD_KEYSTORE_PASSWORD`
