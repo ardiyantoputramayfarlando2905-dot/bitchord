@@ -23,13 +23,13 @@ jobs:
 
     steps:
       - name: Checkout community build configuration
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           path: community
 
       - name: Checkout upstream BitChord source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.UPSTREAM_REF }}
