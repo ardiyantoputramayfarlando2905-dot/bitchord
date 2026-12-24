@@ -25,6 +25,7 @@ jobs:
       - name: Checkout community build configuration
         uses: actions/checkout@v4
         with:
+          ref: main
           path: community
 
       - name: Checkout upstream BitChord source
